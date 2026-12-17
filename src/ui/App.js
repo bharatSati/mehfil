@@ -11,6 +11,9 @@ const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', 
 
 const HINTS = [
   { key: 'space', label: 'play/pause' },
+  { key: 'n', label: 'queue song' },
+  { key: '↑/↓', label: 'select queue' },
+  { key: '[ ]', label: 'reorder' },
   { key: 'tab', label: 'channel' },
   { key: '←/→', label: 'volume' },
   { key: 's', label: 'status' },
@@ -21,13 +24,16 @@ const HINTS = [
 const HELP_ROWS = [
   ['space / p', 'pause / resume'],
   ['x', 'stop playback'],
-  ['r', 'replay track'],
+  ['r', 'replay current track'],
   ['tab', 'switch channel'],
   ['m / a', 'select channel'],
   ['← →  - +', 'volume ±5%'],
   ['s', 'status'],
   ['?', 'toggle help'],
   ['q', 'quit'],
+  ['n', 'add song (enter · esc)'],
+  ['↑ ↓', 'select queued song'],
+  ['[ ]', 'move song up/down'],
 ];
 
 const STATUS_PILLS = {
@@ -103,7 +109,8 @@ function statusSummary(state) {
       : state.ambient
         ? `${state.ambient.name} missing`
         : 'off';
-  return `${state.status} · ${formatTime(state.position)} / ${total} · music ${state.musicVolume}% · ambience ${state.ambientVolume}% (${ambience})`;
+  const queued = state.queue.length > 0 ? `${state.queue.length} queued` : 'queue empty';
+  return `${state.status} · ${formatTime(state.position)} / ${total} · music ${state.musicVolume}% · ambience ${state.ambientVolume}% (${ambience}) · ${queued}`;
 }
 
 function useTerminalSize() {
@@ -129,7 +136,7 @@ function useTerminalSize() {
 
 function pickHints(width) {
   const inner = Math.max(10, width - 2);
-  const priority = ['space', 'tab', 'q', '?', '←/→', 's'];
+  const priority = ['space', 'n', 'tab', 'q', '?', '←/→', 's', '↑/↓', '[ ]'];
   const byKey = new Map(HINTS.map(hint => [hint.key, hint]));
 
   const chosen = new Set();
@@ -474,6 +481,85 @@ function MixerCard({ width, compact, musicVolume, ambientVolume, selected }) {
   `;
 }
 
+function QueueCard({
+  width,
+  compact,
+  maxRows,
+  queue,
+  selected,
+  inputMode,
+  inputValue,
+}) {
+  const start = Math.max(
+    0,
+    Math.min(selected - (maxRows - 1), queue.length - maxRows),
+  );
+  const visible = queue.slice(start, start + maxRows);
+  const hidden = queue.length - visible.length;
+  const statusLabel = inputMode
+    ? 'adding…'
+    : queue.length > 0
+      ? `${queue.length} up next`
+      : 'empty';
+
+  return html`
+    <${Box}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor=${theme.border}
+      borderLeftColor=${theme.violet}
+      paddingX=${2}
+      paddingY=${compact ? 0 : 1}
+      width=${width}
+    >
+      <${Box} justifyContent="space-between">
+        <${Text} color=${theme.violet} bold>◆ QUEUE<//>
+        <${Text} color=${inputMode ? theme.textBright : theme.faint}>${statusLabel}<//>
+      <//>
+      <${Box} marginTop=${compact ? 0 : 1} flexDirection="column">
+        ${inputMode
+          ? html`
+              <${Box} flexDirection="column">
+                <${Text} color=${theme.textBright} wrap="truncate-end">
+                  ${`+ ${inputValue || 'type a song name…'}▌`}
+                <//>
+                ${compact
+                  ? null
+                  : html`<${Text} color=${theme.faint}>enter · add to queue   esc · cancel<//>`}
+              <//>
+            `
+          : queue.length === 0
+            ? html`<${Text} color=${theme.faint}>empty · press n to add a song<//>`
+            : visible.map((entry, offset) => {
+                const index = start + offset;
+                return html`
+                  <${Box} key=${entry.id}>
+                    <${Text} color=${index === selected ? theme.music : theme.faint}>
+                      ${index === selected ? '▸ ' : '  '}${`${index + 1}. `}
+                    <//>
+                    <${Text}
+                      color=${index === selected ? theme.textBright : theme.muted}
+                      bold=${index === selected}
+                      wrap="truncate-end"
+                    >${entry.query}<//>
+                  <//>
+                `;
+              })}
+        ${!compact && !inputMode && hidden > 0
+          ? html`<${Text} color=${theme.faint}>${`+${hidden} more`}<//>`
+          : null}
+      <//>
+      ${compact || inputMode || queue.length === 0
+        ? null
+        : html`
+            <${Text} color=${theme.faint} wrap="truncate-end">
+              ↑↓ select · [ ] move · n add · played songs loop to the end
+            <//>
+          `}
+    <//>
+  `;
+}
+
 function HelpEntry({ keys, description }) {
   return html`
     <${Box}>
@@ -487,7 +573,7 @@ function HelpEntry({ keys, description }) {
 
 function HelpPanel({ width }) {
   const inner = width - 6;
-  const twoColumn = inner >= 52;
+  const twoColumn = inner >= 66;
   const half = Math.ceil(HELP_ROWS.length / 2);
   const columns = twoColumn
     ? [HELP_ROWS.slice(0, half), HELP_ROWS.slice(half)]
@@ -530,7 +616,7 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
 
   const width = clamp(columns - 2, 24, 88);
   const narrow = width < 72;
-  const compact = rows < 32 || width < 64;
+  const compact = rows < 42 || width < 64;
   const tight = compact && narrow && rows < 27;
   const sectionGap = tight ? 0 : 1;
 
@@ -540,12 +626,17 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
   const [eqFrame, setEqFrame] = useState(0);
   const [showHelp, setShowHelp] = useState(false);
   const [notice, setNotice] = useState('starting session…');
+  const [queueSelected, setQueueSelected] = useState(0);
+  const [inputMode, setInputMode] = useState(false);
+  const [inputValue, setInputValue] = useState('');
   const previousStatus = useRef(null);
   const previousAmbientError = useRef(null);
 
   const {
     status,
+    query,
     track,
+    queue,
     ambient: ambientInfo,
     ambientActive,
     ambientError,
@@ -589,6 +680,10 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
     setNotice(`${ambientError} · music continues`);
   }, [ambientError]);
 
+  useEffect(() => {
+    setQueueSelected(index => Math.min(index, Math.max(0, queue.length - 1)));
+  }, [queue.length]);
+
   const animating =
     status === 'searching' || status === 'loading' || status === 'playing';
 
@@ -624,8 +719,87 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
     [ambientVolume, musicVolume, player, selected],
   );
 
+  const submitQueue = useCallback(() => {
+    const value = inputValue.trim();
+    setInputMode(false);
+    setInputValue('');
+
+    if (!value) {
+      setNotice('queue unchanged · n to add a song');
+      return;
+    }
+
+    const entry = player.enqueue(value);
+    if (entry) {
+      setNotice(`queued “${value}” · ${player.getState().queue.length} up next`);
+    }
+  }, [inputValue, player]);
+
+  const moveQueueSelection = useCallback(
+    delta => {
+      const items = player.getState().queue;
+      if (items.length === 0) {
+        setNotice('queue empty · n to add a song');
+        return;
+      }
+
+      const from = clamp(queueSelected, 0, items.length - 1);
+      const to = from + delta;
+      if (to < 0) {
+        setNotice('already at the top of the queue');
+        return;
+      }
+      if (to >= items.length) {
+        setNotice('already at the end of the queue');
+        return;
+      }
+
+      if (player.moveQueue(from, delta)) {
+        setQueueSelected(to);
+        setNotice(`moved “${items[from].query}” ${delta < 0 ? 'up' : 'down'}`);
+      }
+    },
+    [player, queueSelected],
+  );
+
   useInput(
     (input, key) => {
+      if (inputMode) {
+        if (key.return) {
+          submitQueue();
+          return;
+        }
+
+        if (key.escape) {
+          setInputMode(false);
+          setInputValue('');
+          setNotice('queue input cancelled');
+          return;
+        }
+
+        if (key.backspace || key.delete) {
+          setInputValue(value => value.slice(0, -1));
+          return;
+        }
+
+        if (
+          key.ctrl ||
+          key.meta ||
+          key.tab ||
+          key.leftArrow ||
+          key.rightArrow ||
+          key.upArrow ||
+          key.downArrow
+        ) {
+          return;
+        }
+
+        if (input) {
+          setInputValue(value => `${value}${input}`.slice(0, 120));
+        }
+        return;
+      }
+
       if (input === 'q' || input === 'Q') {
         player.stop();
         exit();
@@ -653,8 +827,27 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
 
       if (input === 'r' || input === 'R') {
         if (['ended', 'stopped', 'error'].includes(status)) {
-          player.start(song, ambient);
+          player.replay();
         }
+        return;
+      }
+
+      if (input === 'n' || input === 'N') {
+        setInputMode(true);
+        setInputValue('');
+        setNotice('add to queue · type a song · enter to queue · esc to cancel');
+        return;
+      }
+
+      if (queue.length > 0 && (key.upArrow || key.downArrow)) {
+        setQueueSelected(index =>
+          clamp(index + (key.upArrow ? -1 : 1), 0, queue.length - 1),
+        );
+        return;
+      }
+
+      if (input === '[' || input === ']') {
+        moveQueueSelection(input === '[' ? -1 : 1);
         return;
       }
 
@@ -698,8 +891,9 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
 
   const leftWidth = Math.floor((width - 1) / 2);
   const rightWidth = width - 1 - leftWidth;
-  const noticeColor =
-    status === 'error'
+  const noticeColor = inputMode
+    ? theme.textBright
+    : status === 'error'
       ? theme.danger
       : status === 'paused'
         ? theme.warn
@@ -725,7 +919,7 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
           <${NowPlaying}
             width=${width}
             compact=${compact}
-            query=${song}
+            query=${query || song}
             track=${track}
             position=${position}
             duration=${duration}
@@ -758,6 +952,21 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
                   musicVolume=${musicVolume}
                   ambientVolume=${ambientVolume}
                   selected=${selected}
+                />
+              <//>
+            `}
+        ${showHelp
+          ? null
+          : html`
+              <${Box} key="queue" marginTop=${sectionGap}>
+                <${QueueCard}
+                  width=${width}
+                  compact=${compact}
+                  maxRows=${tight ? 1 : compact ? 2 : 4}
+                  queue=${queue}
+                  selected=${queueSelected}
+                  inputMode=${inputMode}
+                  inputValue=${inputValue}
                 />
               <//>
             `}

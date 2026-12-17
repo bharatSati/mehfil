@@ -19,6 +19,7 @@ The user gets music and ambience **at the same time**, from one command, without
 - Mix music and ambience through FFmpeg
 - Control music volume and ambient volume independently
 - Pause, resume, stop and check playback status from the terminal
+- Build a looping, reorderable song queue while music is playing
 - Map a local video to an ambient sound, played once in full screen when the song starts
 - No browser interaction required
 
@@ -63,6 +64,16 @@ mehfil "<song name>" <bg name>
 4. FFmpeg reads both sources, loops the ambience, applies a separate volume to each and mixes them.
 5. The mixed audio is played as a single output while the user controls playback from the terminal.
 
+## Queue
+
+The queue is a looping playlist. Add songs at any time with `n`, type a query and press `enter`; new songs always go to the end of the queue.
+
+- `↑` / `↓` selects a queued song
+- `[` / `]` moves the selected song up or down
+- When a song finishes naturally, it is appended to the end of the queue and the next song starts
+- When the queue is empty, the current song loops by itself
+- `r` replays the current song without clearing the queue
+
 ## Ambient videos
 
 A local video can be mapped to an ambient sound, for example `rain` -> `rain.mp4`.
@@ -87,7 +98,7 @@ mehfil "Kun Faya Kun" thunder
 mehfil "Yellow Coldplay" ocean
 ```
 
-Playback controls include **pause**, **resume**, **stop**, **status** and separate **music** and **ambient** volume adjustment.
+Playback controls include **pause**, **resume**, **stop**, **status**, queue management (`n`, arrows, `[` / `]`) and separate **music** and **ambient** volume adjustment.
 
 ## Requirements
 

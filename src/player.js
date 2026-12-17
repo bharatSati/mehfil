@@ -18,6 +18,7 @@ const MAX_CONNECT_ATTEMPTS = 6;
 const MAX_TOTAL_RECONNECTS = 12;
 const RECONNECT_BASE_DELAY_MS = 250;
 const EARLY_EOF_TOLERANCE_SECONDS = 5;
+const AUTO_ADVANCE_DELAY_MS = 600;
 
 function wait(ms, signal) {
   return new Promise(resolve => {
@@ -160,6 +161,7 @@ export class Player extends EventEmitter {
       status: 'idle',
       query: '',
       track: null,
+      queue: [],
       ambient: null,
       ambientActive: false,
       ambientError: null,
@@ -177,6 +179,13 @@ export class Player extends EventEmitter {
     this.clock = null;
     this.pacer = null;
     this.pipeline = null;
+    this.entrySeq = 0;
+    this.current = null;
+    this.queue = [];
+    this.ambientName = null;
+    this.ambientInfo = null;
+    this.ambientError = null;
+    this.advanceTimer = null;
   }
 
   getState() {
@@ -189,9 +198,11 @@ export class Player extends EventEmitter {
   }
 
   async start(query, ambientName = null) {
-    this.teardown();
+    this.cancelAdvance();
+    this.queue = [];
+    this.current = { id: ++this.entrySeq, query };
+    this.ambientName = ambientName ?? null;
 
-    const runId = ++this.runId;
     let ambientInfo = null;
     let ambientError = null;
 
@@ -200,6 +211,65 @@ export class Player extends EventEmitter {
       ambientInfo = resolution.info;
       ambientError = resolution.error;
     }
+
+    this.ambientInfo = ambientInfo;
+    this.ambientError = ambientError;
+
+    this.updateState({ queue: [] });
+    return this.playCurrent();
+  }
+
+  replay() {
+    if (!this.current) {
+      return undefined;
+    }
+
+    return this.playCurrent();
+  }
+
+  enqueue(query) {
+    const trimmed = typeof query === 'string' ? query.trim() : '';
+    if (!trimmed) {
+      return null;
+    }
+
+    const entry = { id: ++this.entrySeq, query: trimmed };
+    this.queue = [...this.queue, entry];
+    this.updateState({ queue: this.queue });
+    return entry;
+  }
+
+  moveQueue(index, delta) {
+    const from = index;
+    const to = from + delta;
+
+    if (
+      !Number.isInteger(from) ||
+      from < 0 ||
+      from >= this.queue.length ||
+      to < 0 ||
+      to >= this.queue.length
+    ) {
+      return false;
+    }
+
+    const next = [...this.queue];
+    [next[from], next[to]] = [next[to], next[from]];
+    this.queue = next;
+    this.updateState({ queue: next });
+    return true;
+  }
+
+  async playCurrent() {
+    const entry = this.current;
+    const query = entry?.query ?? '';
+
+    this.cancelAdvance();
+    this.teardown();
+
+    const runId = ++this.runId;
+    const ambientInfo = this.ambientInfo;
+    const ambientError = this.ambientError;
 
     if (ambientError) {
       this.updateState({
@@ -281,11 +351,47 @@ export class Player extends EventEmitter {
     }
   }
 
+  scheduleAdvance() {
+    this.cancelAdvance();
+
+    if (!this.current) {
+      return;
+    }
+
+    this.advanceTimer = setTimeout(() => {
+      this.advanceTimer = null;
+      this.advanceToNext();
+    }, AUTO_ADVANCE_DELAY_MS);
+  }
+
+  cancelAdvance() {
+    if (this.advanceTimer) {
+      clearTimeout(this.advanceTimer);
+      this.advanceTimer = null;
+    }
+  }
+
+  advanceToNext() {
+    if (!this.current) {
+      return;
+    }
+
+    const finished = this.current;
+    const rotated = [...this.queue, finished];
+    const next = rotated.shift();
+
+    this.queue = rotated;
+    this.current = next;
+    this.updateState({ queue: rotated });
+    this.playCurrent();
+  }
+
   stop() {
     const wasActive = ['searching', 'loading', 'playing', 'paused'].includes(
       this.state.status,
     );
 
+    this.cancelAdvance();
     this.runId += 1;
     this.teardown();
 
@@ -348,6 +454,7 @@ export class Player extends EventEmitter {
   }
 
   teardown() {
+    this.cancelAdvance();
     this.abortController?.abort();
     this.abortController = null;
     this.stopClock();
@@ -1031,6 +1138,7 @@ export class Player extends EventEmitter {
         ambientActive: false,
         reconnecting: false,
       });
+      this.scheduleAdvance();
     });
 
     connectMusic(streamUrl, 0);
