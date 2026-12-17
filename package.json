@@ -10,9 +10,13 @@
     "start": "node bin/mehfil.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
-    "commander": "^15.1.0"
+    "commander": "^15.1.0",
+    "htm": "^3.1.1",
+    "ink": "^8.0.0",
+    "ink-gradient": "^4.0.1",
+    "react": "^19.3.1"
   }
 }
