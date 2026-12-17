@@ -1,0 +1,18 @@
+{
+  "name": "mehfil",
+  "version": "0.1.0",
+  "description": "Personal terminal-based music player that streams music from YouTube with looping local ambience mixed via FFmpeg.",
+  "type": "module",
+  "bin": {
+    "mehfil": "bin/mehfil.js"
+  },
+  "scripts": {
+    "start": "node bin/mehfil.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "commander": "^15.1.0"
+  }
+}
