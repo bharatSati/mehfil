@@ -11,6 +11,7 @@ export const theme = {
   violet: '#c792ea',
   good: '#7ee787',
   warn: '#ffd580',
+  danger: '#ff7b72',
   keyFg: '#dbe4f0',
   keyBg: '#232c3d',
   brand: ['#ffd580', '#ff9a8b', '#c792ea'],

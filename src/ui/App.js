@@ -1,12 +1,13 @@
-import { createElement, useCallback, useEffect, useState } from 'react';
+import { createElement, useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput, useStdin, useStdout } from 'ink';
 import Gradient from 'ink-gradient';
 import htm from 'htm';
+import { Player } from '../player.js';
 import { ambientMeta, buildEqualizer, clamp, formatTime, theme } from './theme.js';
 
 const html = htm.bind(createElement);
 
-const PREVIEW_DURATION = 227;
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const HINTS = [
   { key: 'space', label: 'play/pause' },
@@ -19,6 +20,8 @@ const HINTS = [
 
 const HELP_ROWS = [
   ['space / p', 'pause / resume'],
+  ['x', 'stop playback'],
+  ['r', 'replay track'],
   ['tab', 'switch channel'],
   ['m / a', 'select channel'],
   ['← →  - +', 'volume ±5%'],
@@ -26,6 +29,65 @@ const HELP_ROWS = [
   ['?', 'toggle help'],
   ['q', 'quit'],
 ];
+
+const STATUS_PILLS = {
+  idle: { label: '○ READY', color: theme.faint },
+  searching: { label: '◌ SEARCHING', color: theme.violet },
+  loading: { label: '◌ LOADING', color: theme.violet },
+  playing: { label: '● PLAYING', color: theme.good },
+  paused: { label: '❚❚ PAUSED', color: theme.warn },
+  ended: { label: '■ ENDED', color: theme.muted },
+  stopped: { label: '■ STOPPED', color: theme.muted },
+  error: { label: '✕ ERROR', color: theme.danger },
+};
+
+const STATUS_TAGS = {
+  idle: 'idle',
+  searching: 'searching',
+  loading: 'tuning',
+  playing: 'streaming',
+  paused: 'on hold',
+  ended: 'finished',
+  stopped: 'stopped',
+  error: 'error',
+};
+
+const STATUS_RIGHT_LABELS = {
+  idle: 'idle',
+  searching: 'searching',
+  loading: 'tuning',
+  playing: 'live mix',
+  paused: 'paused',
+  ended: 'finished',
+  stopped: 'stopped',
+  error: 'error',
+};
+
+function noticeForState(state) {
+  switch (state.status) {
+    case 'searching':
+      return `searching YouTube for “${state.query}”…`;
+    case 'loading':
+      return 'match found · tuning the audio stream…';
+    case 'playing':
+      return 'streaming live · space to pause · ? for controls';
+    case 'paused':
+      return 'paused · space to resume';
+    case 'ended':
+      return 'track ended · r to replay · q to quit';
+    case 'stopped':
+      return 'stopped · r to replay · q to quit';
+    case 'error':
+      return `${state.error ?? 'playback error'} · r to retry · q to quit`;
+    default:
+      return 'starting session…';
+  }
+}
+
+function statusSummary(state) {
+  const total = state.duration > 0 ? formatTime(state.duration) : '--:--';
+  return `${state.status} · ${formatTime(state.position)} / ${total} · music ${state.musicVolume}% · ambience ${state.ambientVolume}%`;
+}
 
 function useTerminalSize() {
   const { stdout } = useStdout();
@@ -83,10 +145,7 @@ function Hint({ hotkey, label }) {
 }
 
 function Header({ width, compact, status, version }) {
-  const pill =
-    status === 'playing'
-      ? { label: '● PLAYING', color: theme.good }
-      : { label: '❚❚ PAUSED', color: theme.warn };
+  const pill = STATUS_PILLS[status] ?? STATUS_PILLS.idle;
 
   return html`
     <${Box} width=${width} paddingX=${1} justifyContent="space-between" alignItems="center">
@@ -117,6 +176,20 @@ function ProgressBar({ ratio, width }) {
   `;
 }
 
+function PulseBar({ width, frame }) {
+  const safeWidth = Math.max(1, width);
+  const segment = Math.min(8, safeWidth);
+  const travel = safeWidth - segment;
+  const period = Math.max(1, travel * 2);
+  const step = (frame * 2) % period;
+  const offset = travel > 0 ? (step <= travel ? step : period - step) : 0;
+  const line = `${'─'.repeat(offset)}${'━'.repeat(segment)}${'─'.repeat(
+    Math.max(0, safeWidth - offset - segment),
+  )}`;
+
+  return html`<${Text} color=${theme.violet}>${line}<//>`;
+}
+
 function VolumeBar({ value, color, dimmed, segments = 12 }) {
   const filled = Math.round((clamp(value, 0, 100) / 100) * segments);
 
@@ -127,13 +200,58 @@ function VolumeBar({ value, color, dimmed, segments = 12 }) {
   `;
 }
 
-function NowPlaying({ width, compact, song, ambient, position, duration, status, eqFrame }) {
+function NowPlaying({
+  width,
+  compact,
+  query,
+  track,
+  position,
+  duration,
+  status,
+  eqFrame,
+}) {
   const contentWidth = width - 6;
-  const timeLabel = `${formatTime(position)} / ${formatTime(duration)}`;
-  const barWidth = Math.max(8, contentWidth - timeLabel.length - 2);
-  const ratio = duration > 0 ? clamp(position / duration, 0, 1) : 0;
-  const playing = status === 'playing';
-  const eq = buildEqualizer(eqFrame, 9, playing);
+  const barWidth = Math.max(8, contentWidth - 13 - 2);
+  const busy = status === 'searching' || status === 'loading';
+  const active = status === 'playing';
+  const ratio =
+    duration > 0
+      ? clamp(position / duration, 0, 1)
+      : status === 'ended'
+        ? 1
+        : 0;
+
+  const darkEq = buildEqualizer(eqFrame, 9, active);
+  const spinner = SPINNER_FRAMES[eqFrame % SPINNER_FRAMES.length];
+  const rightGlyph = busy ? spinner : darkEq;
+  const rightColor = busy
+    ? theme.violet
+    : active
+      ? theme.music
+      : theme.faint;
+
+  let title = track?.title ?? query;
+  let subtitle = 'ready';
+
+  if (status === 'searching' || status === 'idle') {
+    title = `Searching “${query}”`;
+    subtitle = 'yt-dlp · YouTube search';
+  } else if (track) {
+    const channel = track.channel || 'YouTube';
+    if (status === 'loading') {
+      subtitle = `${channel} · resolving audio stream…`;
+    } else if (status === 'error') {
+      subtitle = `${channel} · playback failed`;
+    } else if (status === 'ended') {
+      subtitle = `${channel} · playback finished`;
+    } else if (status === 'stopped') {
+      subtitle = `${channel} · playback stopped`;
+    } else {
+      subtitle = `${channel} · YouTube audio stream`;
+    }
+  } else if (status === 'error') {
+    subtitle = 'no track loaded';
+  }
 
   return html`
     <${Box}
@@ -147,7 +265,7 @@ function NowPlaying({ width, compact, song, ambient, position, duration, status,
     >
       <${Box} justifyContent="space-between">
         <${Text} color=${theme.music} bold>◆ NOW PLAYING<//>
-        <${Text} color=${theme.faint}>${playing ? 'streaming' : 'on hold'}<//>
+        <${Text} color=${theme.faint}>${STATUS_TAGS[status] ?? status}<//>
       <//>
       <${Box}
         marginTop=${compact ? 0 : 1}
@@ -155,20 +273,26 @@ function NowPlaying({ width, compact, song, ambient, position, duration, status,
         alignItems="center"
       >
         <${Box} flexDirection="column" width=${Math.max(12, contentWidth - 11)} marginRight=${2}>
-          <${Text} color=${theme.textBright} bold wrap="truncate-end">${song}<//>
-          <${Text} color=${theme.faint} wrap="truncate-end">
-            ${ambient ? 'YouTube · audio stream · local ambience' : 'YouTube · audio stream · audio only'}
-          <//>
+          <${Text} color=${theme.textBright} bold wrap="truncate-end">${title}<//>
+          <${Text} color=${theme.faint} wrap="truncate-end">${subtitle}<//>
         <//>
         <${Box} flexDirection="column" alignItems="flex-end" width=${9}>
-          <${Text} color=${playing ? theme.music : theme.faint}>${eq}<//>
-          <${Text} color=${theme.faint}>${playing ? 'live mix' : 'paused'}<//>
+          <${Text} color=${rightColor}>${rightGlyph}<//>
+          <${Text} color=${theme.faint}>${STATUS_RIGHT_LABELS[status] ?? status}<//>
         <//>
       <//>
       <${Box} marginTop=${compact ? 0 : 1} alignItems="center">
-        <${ProgressBar} ratio=${ratio} width=${barWidth} />
-        <${Text} color=${theme.text}>${`  ${formatTime(position)}`}<//>
-        <${Text} color=${theme.faint}>${` / ${formatTime(duration)}`}<//>
+        ${busy
+          ? html`<${PulseBar} width=${barWidth} frame=${eqFrame} />`
+          : html`<${ProgressBar} ratio=${ratio} width=${barWidth} />`}
+        <${Box} width=${13} marginLeft=${2} justifyContent="flex-end">
+          ${busy
+            ? html`<${Text} color=${theme.faint}>${`${status}…`}<//>`
+            : html`
+                <${Text} key="elapsed" color=${theme.text}>${formatTime(position)}<//>
+                <${Text} key="total" color=${theme.faint}>${` / ${duration > 0 ? formatTime(duration) : '--:--'}`}<//>
+              `}
+        <//>
       <//>
     <//>
   `;
@@ -189,7 +313,7 @@ function AmbientCard({ width, compact, ambient, hasVideo }) {
     >
       <${Box} justifyContent="space-between">
         <${Text} color=${theme.ambient} bold>◆ AMBIENCE<//>
-        <${Text} color=${theme.faint}>${ambient ? '∞ looping' : 'off'}<//>
+        <${Text} color=${theme.faint}>${ambient ? 'queued' : 'off'}<//>
       <//>
       <${Box} marginTop=${compact ? 0 : 1} alignItems="center">
         <${Text}>${meta.icon}<//>
@@ -281,8 +405,9 @@ function HelpEntry({ keys, description }) {
 function HelpPanel({ width }) {
   const inner = width - 6;
   const twoColumn = inner >= 52;
+  const half = Math.ceil(HELP_ROWS.length / 2);
   const columns = twoColumn
-    ? [HELP_ROWS.slice(0, 4), HELP_ROWS.slice(4)]
+    ? [HELP_ROWS.slice(0, half), HELP_ROWS.slice(half)]
     : [HELP_ROWS];
 
   return html`
@@ -326,38 +451,57 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
   const tight = compact && narrow && rows < 27;
   const sectionGap = tight ? 0 : 1;
 
-  const [status, setStatus] = useState('playing');
-  const [position, setPosition] = useState(0);
-  const [musicVolume, setMusicVolume] = useState(70);
-  const [ambientVolume, setAmbientVolume] = useState(45);
+  const [player] = useState(() => new Player());
+  const [state, setState] = useState(() => player.getState());
   const [selected, setSelected] = useState('music');
   const [eqFrame, setEqFrame] = useState(0);
   const [showHelp, setShowHelp] = useState(false);
-  const [notice, setNotice] = useState('preview mode · playback engine not wired yet');
+  const [notice, setNotice] = useState('starting session…');
+  const previousStatus = useRef(null);
+
+  const {
+    status,
+    track,
+    position,
+    duration,
+    musicVolume,
+    ambientVolume,
+  } = state;
 
   useEffect(() => {
-    if (!interactive || status !== 'playing') {
-      return undefined;
+    const onUpdate = snapshot => setState(snapshot);
+    player.on('update', onUpdate);
+    player.start(song);
+
+    return () => {
+      player.off('update', onUpdate);
+      player.stop();
+    };
+  }, [player, song]);
+
+  useEffect(() => {
+    if (previousStatus.current === state.status) {
+      return;
     }
 
-    const timer = setInterval(() => {
-      setPosition(current => (current + 1) % PREVIEW_DURATION);
-    }, 1000);
+    previousStatus.current = state.status;
+    setNotice(noticeForState(state));
+  }, [state]);
 
-    return () => clearInterval(timer);
-  }, [interactive, status]);
+  const animating =
+    status === 'searching' || status === 'loading' || status === 'playing';
 
   useEffect(() => {
-    if (!interactive || status !== 'playing') {
+    if (!interactive || !animating) {
       return undefined;
     }
 
     const timer = setInterval(() => {
       setEqFrame(frame => frame + 1);
-    }, 140);
+    }, 130);
 
     return () => clearInterval(timer);
-  }, [interactive, status]);
+  }, [interactive, animating]);
 
   const selectChannel = useCallback(channel => {
     setSelected(channel);
@@ -368,31 +512,47 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
     delta => {
       if (selected === 'music') {
         const next = clamp(musicVolume + delta, 0, 100);
-        setMusicVolume(next);
+        player.setMusicVolume(next);
         setNotice(`music volume · ${next}%`);
       } else {
         const next = clamp(ambientVolume + delta, 0, 100);
-        setAmbientVolume(next);
+        player.setAmbientVolume(next);
         setNotice(`ambience volume · ${next}%`);
       }
     },
-    [ambientVolume, musicVolume, selected],
+    [ambientVolume, musicVolume, player, selected],
   );
 
   useInput(
     (input, key) => {
       if (input === 'q' || input === 'Q') {
+        player.stop();
         exit();
         return;
       }
 
       if (input === ' ' || input === 'p' || input === 'P') {
         if (status === 'playing') {
-          setStatus('paused');
-          setNotice('paused · press space to resume');
-        } else {
-          setStatus('playing');
+          player.pause();
+          setNotice('paused · space to resume');
+        } else if (status === 'paused') {
+          player.resume();
           setNotice('resumed · back in the mix');
+        }
+        return;
+      }
+
+      if (input === 'x' || input === 'X') {
+        if (['searching', 'loading', 'playing', 'paused'].includes(status)) {
+          player.stop();
+          setNotice('stopped · press r to replay · q to quit');
+        }
+        return;
+      }
+
+      if (input === 'r' || input === 'R') {
+        if (['ended', 'stopped', 'error'].includes(status)) {
+          player.start(song);
         }
         return;
       }
@@ -423,9 +583,7 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
       }
 
       if (input === 's' || input === 'S') {
-        setNotice(
-          `${status} · ${formatTime(position)} / ${formatTime(PREVIEW_DURATION)} · music ${musicVolume}% · ambience ${ambientVolume}%`,
-        );
+        setNotice(statusSummary(state));
         return;
       }
 
@@ -439,6 +597,14 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
 
   const leftWidth = Math.floor((width - 1) / 2);
   const rightWidth = width - 1 - leftWidth;
+  const noticeColor =
+    status === 'error'
+      ? theme.danger
+      : status === 'paused'
+        ? theme.warn
+        : status === 'ended' || status === 'stopped'
+          ? theme.faint
+          : theme.muted;
 
   return html`
     <${Box}
@@ -458,18 +624,19 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
           <${NowPlaying}
             width=${width}
             compact=${compact}
-            song=${song}
-            ambient=${ambient}
+            query=${song}
+            track=${track}
             position=${position}
-            duration=${PREVIEW_DURATION}
+            duration=${duration}
             status=${status}
             eqFrame=${eqFrame}
           />
         <//>
         ${showHelp
-          ? html`<${Box} marginTop=${sectionGap}><${HelpPanel} width=${width} /><//>`
+          ? html`<${Box} key="help" marginTop=${sectionGap}><${HelpPanel} width=${width} /><//>`
           : html`
               <${Box}
+                key="cards"
                 marginTop=${sectionGap}
                 gap=${tight ? 0 : 1}
                 flexDirection=${narrow ? 'column' : 'row'}
@@ -490,7 +657,7 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
               <//>
             `}
         <${Box} marginTop=${sectionGap} flexDirection="column" paddingX=${1}>
-          <${Text} color=${theme.muted} wrap="truncate-end">${`◦ ${notice}`}<//>
+          <${Text} color=${noticeColor} wrap="truncate-end">${`◦ ${notice}`}<//>
           <${Box} marginTop=${compact ? 0 : 1}>
             ${pickHints(width).map(
               hint => html`<${Hint}

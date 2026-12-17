@@ -18,6 +18,12 @@ export function createProgram() {
     .argument('<song>', 'song name or search query')
     .argument('[ambient]', 'ambient sound name (e.g. rain, thunder, ocean)')
     .action(async (song, ambient) => {
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        console.error('mehfil needs an interactive terminal (TTY).');
+        process.exitCode = 1;
+        return;
+      }
+
       const instance = render(
         createElement(App, {
           song,
