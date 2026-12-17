@@ -68,9 +68,19 @@ function noticeForState(state) {
     case 'searching':
       return `searching YouTube for “${state.query}”…`;
     case 'loading':
-      return 'match found · tuning the audio stream…';
+      return state.ambient?.available
+        ? 'match found · preparing music + ambience…'
+        : 'match found · tuning the audio stream…';
     case 'playing':
-      return 'streaming live · space to pause · ? for controls';
+      if (state.reconnecting) {
+        return 'audio stream interrupted · reconnecting…';
+      }
+      if (state.ambientError) {
+        return `${state.ambientError} · music continues · space to pause`;
+      }
+      return state.ambient?.available
+        ? 'live mix · ambience looping · space to pause · ? for controls'
+        : 'streaming live · space to pause · ? for controls';
     case 'paused':
       return 'paused · space to resume';
     case 'ended':
@@ -86,7 +96,14 @@ function noticeForState(state) {
 
 function statusSummary(state) {
   const total = state.duration > 0 ? formatTime(state.duration) : '--:--';
-  return `${state.status} · ${formatTime(state.position)} / ${total} · music ${state.musicVolume}% · ambience ${state.ambientVolume}%`;
+  const ambience = state.ambientError
+    ? `${state.ambient.name} stopped`
+    : state.ambient?.available
+      ? `${state.ambient.name} looping`
+      : state.ambient
+        ? `${state.ambient.name} missing`
+        : 'off';
+  return `${state.status} · ${formatTime(state.position)} / ${total} · music ${state.musicVolume}% · ambience ${state.ambientVolume}% (${ambience})`;
 }
 
 function useTerminalSize() {
@@ -298,8 +315,70 @@ function NowPlaying({
   `;
 }
 
-function AmbientCard({ width, compact, ambient, hasVideo }) {
-  const meta = ambientMeta(ambient);
+function ambientCardStatus(
+  ambient,
+  ambientInfo,
+  status,
+  ambientActive,
+  ambientError,
+) {
+  if (!ambient) {
+    return { label: 'off', color: theme.faint };
+  }
+
+  if (!ambientInfo) {
+    return { label: 'queued', color: theme.faint };
+  }
+
+  if (!ambientInfo.available) {
+    return { label: 'missing', color: theme.danger };
+  }
+
+  if (ambientError && ['playing', 'paused'].includes(status)) {
+    return { label: 'music only', color: theme.warn };
+  }
+
+  switch (status) {
+    case 'playing':
+      return ambientActive
+        ? { label: 'looping · mixed', color: theme.ambient }
+        : { label: 'music only', color: theme.warn };
+    case 'paused':
+      return { label: 'paused', color: theme.warn };
+    case 'searching':
+    case 'loading':
+      return { label: 'queued', color: theme.faint };
+    case 'ended':
+      return { label: 'finished', color: theme.faint };
+    case 'stopped':
+      return { label: 'stopped', color: theme.faint };
+    case 'error':
+      return { label: 'ready', color: theme.faint };
+    default:
+      return { label: 'ready', color: theme.faint };
+  }
+}
+
+function AmbientCard({
+  width,
+  compact,
+  ambient,
+  ambientInfo,
+  status,
+  ambientActive,
+  ambientError,
+  hasVideo,
+}) {
+  const displayName = ambientInfo?.name || ambient || 'none';
+  const available = Boolean(ambientInfo?.available);
+  const meta = ambientMeta(displayName);
+  const cardStatus = ambientCardStatus(
+    ambient,
+    ambientInfo,
+    status,
+    ambientActive,
+    ambientError,
+  );
 
   return html`
     <${Box}
@@ -313,26 +392,30 @@ function AmbientCard({ width, compact, ambient, hasVideo }) {
     >
       <${Box} justifyContent="space-between">
         <${Text} color=${theme.ambient} bold>◆ AMBIENCE<//>
-        <${Text} color=${theme.faint}>${ambient ? 'queued' : 'off'}<//>
+        <${Text} color=${cardStatus.color}>${cardStatus.label}<//>
       <//>
       <${Box} marginTop=${compact ? 0 : 1} alignItems="center">
         <${Text}>${meta.icon}<//>
         <${Text}
           color=${ambient ? theme.textBright : theme.faint}
           bold
-        >${`  ${ambient || 'none'}`}<//>
-        ${ambient
-          ? html`<${Text} color=${theme.faint}>${'  ·  local file'}<//>`
+        >${`  ${displayName}`}<//>
+        ${available
+          ? html`<${Text} color=${theme.faint}>${'  ·  local loop'}<//>`
           : null}
       <//>
       <${Box} marginTop=${compact ? 0 : 1} flexDirection="column">
-        <${Text} color=${theme.faint} wrap="truncate-middle">
-          ${ambient ? `source · ambience/${ambient}.wav` : 'source · —'}
+        <${Text} color=${available ? theme.muted : theme.faint} wrap="truncate-middle">
+          ${available
+            ? `source · ${ambientInfo.relativePath}`
+            : ambient
+              ? 'source · not found in ambience/'
+              : 'source · —'}
         <//>
         <${Text} color=${theme.faint} wrap="truncate-middle">
           ${ambient
-            ? hasVideo
-              ? `video  · ambience/${ambient}.mp4`
+            ? hasVideo && available
+              ? `video  · ambience/${displayName}.mp4`
               : 'video  · not mapped'
             : 'video  · —'}
         <//>
@@ -458,10 +541,14 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
   const [showHelp, setShowHelp] = useState(false);
   const [notice, setNotice] = useState('starting session…');
   const previousStatus = useRef(null);
+  const previousAmbientError = useRef(null);
 
   const {
     status,
     track,
+    ambient: ambientInfo,
+    ambientActive,
+    ambientError,
     position,
     duration,
     musicVolume,
@@ -471,13 +558,13 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
   useEffect(() => {
     const onUpdate = snapshot => setState(snapshot);
     player.on('update', onUpdate);
-    player.start(song);
+    player.start(song, ambient);
 
     return () => {
       player.off('update', onUpdate);
       player.stop();
     };
-  }, [player, song]);
+  }, [player, song, ambient]);
 
   useEffect(() => {
     if (previousStatus.current === state.status) {
@@ -487,6 +574,20 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
     previousStatus.current = state.status;
     setNotice(noticeForState(state));
   }, [state]);
+
+  useEffect(() => {
+    if (!ambientError) {
+      previousAmbientError.current = null;
+      return;
+    }
+
+    if (previousAmbientError.current === ambientError) {
+      return;
+    }
+
+    previousAmbientError.current = ambientError;
+    setNotice(`${ambientError} · music continues`);
+  }, [ambientError]);
 
   const animating =
     status === 'searching' || status === 'loading' || status === 'playing';
@@ -552,7 +653,7 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
 
       if (input === 'r' || input === 'R') {
         if (['ended', 'stopped', 'error'].includes(status)) {
-          player.start(song);
+          player.start(song, ambient);
         }
         return;
       }
@@ -645,6 +746,10 @@ export function App({ song, ambient = null, hasVideo = false, version = '0.1.0' 
                   width=${narrow ? width : leftWidth}
                   compact=${compact}
                   ambient=${ambient}
+                  ambientInfo=${ambientInfo}
+                  status=${status}
+                  ambientActive=${ambientActive}
+                  ambientError=${ambientError}
                   hasVideo=${hasVideo}
                 />
                 <${MixerCard}
